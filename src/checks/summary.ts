@@ -18,6 +18,7 @@ const DOC_SHORT: Record<string, string> = {
   air_waybill: "Air waybill",
   hazmat_shipping_paper: "Hazmat paper",
   dg_declaration: "DG declaration",
+  pickup_list: "Plan",
   other: "Other"
 };
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;

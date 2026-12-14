@@ -5,7 +5,8 @@ import { SAMPLES } from "./checks/samples";
 import { useAgentChat } from "@cloudflare/ai-chat/react";
 import { getToolName, isToolUIPart, type UIMessage } from "ai";
 import type { MCPServersState } from "agents";
-import type { ChatAgent } from "./server";
+import type { BoardState, ChatAgent } from "./server";
+import { Board } from "./board";
 import {
   Badge,
   Button,
@@ -290,9 +291,13 @@ function Chat() {
   const [isAddingServer, setIsAddingServer] = useState(false);
   const mcpPanelRef = useRef<HTMLDivElement>(null);
 
-  const agent = useAgent<ChatAgent>({    agent: "ChatAgent",
+  const [tab, setTab] = useState<"chat" | "board">("chat");
+  const [board, setBoard] = useState<BoardState>({ rows: [], unassigned: [], busy: null, updatedAt: "" });
+
+  const agent = useAgent<ChatAgent, BoardState>({    agent: "ChatAgent",
         name: visitorId,
     onOpen: useCallback(() => setConnected(true), []),
+    onStateUpdate: useCallback((s: BoardState) => setBoard(s), []),
     onClose: useCallback(() => setConnected(false), []),
     onError: useCallback(
       (error: Event) => console.error("WebSocket error:", error),
@@ -480,11 +485,11 @@ function Chat() {
   return (
     <div
       className="flex flex-col h-screen bg-kumo-elevated relative"
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      onDragOver={tab === "chat" ? handleDragOver : undefined}
+      onDragLeave={tab === "chat" ? handleDragLeave : undefined}
+      onDrop={tab === "chat" ? handleDrop : undefined}
     >
-      {isDragging && (
+      {tab === "chat" && isDragging && (
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-kumo-elevated/80 backdrop-blur-sm border-2 border-dashed border-kumo-brand rounded-xl m-2 pointer-events-none">
           <div className="flex flex-col items-center gap-2 text-kumo-brand">
             <ImageIcon size={40} />
@@ -497,15 +502,23 @@ function Chat() {
 
       {/* Header */}
       <header className="px-5 py-4 bg-kumo-base border-b border-kumo-line">
-        <div className="max-w-3xl mx-auto flex items-center justify-between">
+        <div className={`${tab === "board" ? "max-w-6xl" : "max-w-3xl"} mx-auto flex items-center justify-between`}>
           <div className="flex items-center gap-3">
             <h1 className="text-lg font-semibold text-kumo-default">
               <span className="mr-2">⛅</span>Shipment Document Checker
             </h1>
-            <Badge variant="secondary">
-              <ChatCircleDotsIcon size={12} weight="bold" className="mr-1" />
-              AI Chat
-            </Badge>
+            <div className="flex rounded-lg border border-kumo-line overflow-hidden text-sm">
+              {(["chat", "board"] as const).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTab(t)}
+                  className={`px-3 py-1 ${tab === t ? "bg-kumo-contrast text-kumo-inverse" : "text-kumo-default hover:bg-kumo-control"}`}
+                >
+                  {t === "chat" ? "Chat" : `Board${board.rows.length ? ` (${board.rows.length})` : ""}`}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-1.5">
@@ -706,6 +719,10 @@ function Chat() {
         </div>
       </header>
 
+      {tab === "board" && <Board agent={agent} board={board} connected={connected} />}
+
+      {tab === "chat" && (
+      <>
       {/* Messages */}
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-5 py-6 space-y-5">
@@ -716,7 +733,7 @@ function Chat() {
               contents={
                 <div className="flex flex-col items-center gap-3">
                 <Text size="sm" variant="secondary">
-                  PDFs, photos, or text files. Any template. Or try a sample shipment:
+                  PDFs, photos, or text files. Any template. Checking many shipments at once? Use the Board tab. Or try a sample shipment:
                 </Text>
                 <div className="flex flex-wrap justify-center gap-2">
                   {SAMPLES.map((sample) => (
@@ -1016,6 +1033,8 @@ function Chat() {
           <PoweredByCloudflare href="https://developers.cloudflare.com/agents/" />
         </div>
       </div>
+      </>
+      )}
     </div>
   );
 }

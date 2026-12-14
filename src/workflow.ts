@@ -1,165 +1,20 @@
 import { AgentWorkflow } from "agents/workflows";
 import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
-import { extractFields, pdfToText, SECOND_VISION_MODEL, transcribeImage } from "./checks/extract";
-import { runRules, type Settings } from "./checks/rules";
-import type { CheckedDoc } from "./checks/types";
-import { crossCheckReads, verifyExtraction } from "./checks/verify";
+import { checkDocuments, readDocuments } from "./read-docs";
 import type { ChatAgent } from "./server";
 
-type CheckParams = {
-  checkId: string;
-  fileCount: number;
-};
+export type { ReadDoc } from "./read-docs";
 
-export type ReadDoc = CheckedDoc & {
-  source: "text" | "pdf" | "photo";
-  error?: string;
-  notes?: string[];
-};
-
-// A text PDF yields at least this many characters. Less means it is a scan.
-const MIN_PDF_TEXT = 40;
-
-const AI_RETRIES = {
-  retries: { limit: 3, delay: "2 seconds", backoff: "exponential" },
-  timeout: "3 minutes"
-} as const;
-
-export class DocCheckWorkflow extends AgentWorkflow<ChatAgent, CheckParams> {
-  async run(event: AgentWorkflowEvent<CheckParams>, step: AgentWorkflowStep) {
+// Quick check: the files attached in one chat message are one shipment.
+export class DocCheckWorkflow extends AgentWorkflow<ChatAgent, { checkId: string; fileCount: number }> {
+  async run(event: AgentWorkflowEvent<{ checkId: string; fileCount: number }>, step: AgentWorkflowStep) {
     const { checkId } = event.payload;
-    const docs: ReadDoc[] = [];
 
-    // Pages of one scanned PDF arrive as "name page 1.jpg", "name page 2.jpg".
-    // Group them back into one document.
-    const names = await step.do("list-files", async () => this.agent.getCheckFileNames(checkId));
-    const groups: { name: string; idx: number[] }[] = [];
-    for (const f of names) {
-      const page = f.name.match(/^(.*) page \d+\.jpg$/);
-      const docName = page ? `${page[1]}.pdf` : f.name;
-      const last = groups[groups.length - 1];
-      if (page && last?.name === docName) last.idx.push(f.idx);
-      else groups.push({ name: docName, idx: [f.idx] });
-    }
-
-    for (const group of groups) {
-      // Step 1 for each file: turn it into text.
-      // Photos go to the vision model, PDFs to toMarkdown, text is used as is.
-      const pages: { source: ReadDoc["source"]; text: string; error?: string }[] = [];
-      for (const i of group.idx) {
-        pages.push(
-          await step.do(`read-file-${i}`, AI_RETRIES, async () => {
-            const file = await this.agent.getCheckFile(checkId, i);
-            if (!file) return { source: "text" as const, text: "", error: "File not found." };
-            const base64 = file.data.slice(file.data.indexOf(",") + 1);
-            if (file.mediaType.startsWith("image/")) {
-              return { source: "photo" as const, text: await transcribeImage(this.env.AI, file.data) };
-            }
-            if (file.mediaType === "application/pdf") {
-              const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
-              const text = await pdfToText(this.env.AI, file.name, bytes);
-              if (text.replace(/\s/g, "").length < MIN_PDF_TEXT) {
-                return { source: "pdf" as const, text, error: "This looks like a scanned PDF with no text layer. Upload it as a photo or screenshot." };
-              }
-              return { source: "pdf" as const, text };
-            }
-            const text = new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
-            return { source: "text" as const, text };
-          })
-        );
-      }
-
-      // Double keying: a second vision model reads each photo on its own.
-      // If it fails, the check goes on and the document is flagged for a person.
-      const secondReads: (string | null)[] = [];
-      if (pages.every((p) => p.source === "photo" && !p.error)) {
-        for (const i of group.idx) {
-          secondReads.push(
-            await step.do(`second-read-${i}`, AI_RETRIES, async () => {
-              const file = await this.agent.getCheckFile(checkId, i);
-              if (!file) return null;
-              try {
-                return await transcribeImage(this.env.AI, file.data, SECOND_VISION_MODEL);
-              } catch (e) {
-                console.warn(`[doc-check] Second read failed for page ${i}:`, e instanceof Error ? e.message : e);
-                return null;
-              }
-            })
-          );
-        }
-      }
-      const secondText = secondReads.every((t) => typeof t === "string") && secondReads.length
-        ? secondReads.join("\n\n--- next page ---\n\n")
-        : null;
-      if (secondText) console.log(`[doc-check] Second read of ${group.name}:\n${secondText.slice(0, 4000)}`);
-
-      const source = pages[0]?.source ?? "text";
-      const text = pages.map((p) => p.text).join("\n\n--- next page ---\n\n");
-      const error = pages.find((p) => p.error)?.error;
-      if (error || !text.trim()) {
-        docs.push({ name: group.name, docType: "other", fields: [], lineItems: [], source, error: error ?? "No text found." });
-        continue;
-      }
-
-      // Step 2 for each document: the AI pulls out fields, then code checks every quote.
-      // If the AI keeps failing, the document goes to review instead of stopping the check.
-      const checked = await step.do(`extract-${group.idx[0]}`, AI_RETRIES, async (): Promise<ReadDoc> => {
-        try {
-          console.log(`[doc-check] Text read from ${group.name}:\n${text.slice(0, 4000)}`);
-          const extraction = await extractFields(this.env.AI, text);
-          console.log(`[doc-check] Fields the AI returned for ${group.name}:`, JSON.stringify(extraction.fields));
-          if (extraction.hazmatItems?.length) console.log(`[doc-check] Hazmat lines on ${group.name}:`, JSON.stringify(extraction.hazmatItems));
-          const checkedDoc = verifyExtraction(group.name, text, extraction);
-          if (source !== "photo") return { ...checkedDoc, source };
-          if (secondText) return { ...crossCheckReads(checkedDoc, secondText), source };
-          return { ...checkedDoc, source, notes: ["The second read of this photo failed, so its numbers were only read once."] };
-        } catch (e) {
-          return { name: group.name, docType: "other", fields: [], lineItems: [], source, error: e instanceof Error ? e.message : String(e) };
-        }
-      });
-      docs.push(checked);
-    }
+    // Steps 1 and 2: read each file and check every value against its text.
+    const docs = await readDocuments(step, this.agent, this.env.AI, checkId);
 
     // Step 3: plain code runs the rules on the verified values.
-    const result = await step.do("run-rules", async () => {
-      const settings: Settings = await this.agent.getSettings();
-      const { overall, checks } = runRules(docs.filter((d) => !d.error), settings);
-      for (const d of docs.filter((x) => x.notes?.length)) {
-        checks.unshift({
-          id: `notes-${d.name}`,
-          label: "Photos read twice",
-          headline: `${d.name} was only read once`,
-          values: [],
-          action: "The second read failed, so check the numbers on it by hand.",
-          status: "review",
-          detail: d.notes!.join(" ") + " Check the numbers by hand.",
-          evidence: []
-        });
-      }
-      for (const d of docs.filter((x) => x.error)) {
-        checks.unshift({
-          id: `read-error-${d.name}`,
-          label: "All files readable",
-          headline: `Couldn't read ${d.name}`,
-          values: [{ source: "Reason", value: d.error ?? "Unknown" }],
-          action: "Check it by hand, or upload a clearer copy.",
-          status: "review",
-          detail: `${d.error} Check this document by hand.`,
-          evidence: []
-        });
-      }
-      // A document that could not be read is not proof it is missing, so send that to a person.
-      if (docs.some((d) => d.error)) {
-        const req = checks.find((c) => c.id === "required-docs");
-        if (req && req.status === "fail") {
-          req.status = "review";
-          req.detail += " Some documents could not be read, so a person should confirm this.";
-        }
-      }
-      const stillFails = checks.some((c) => c.status === "fail");
-      const finalOverall = stillFails ? "fail" : checks.some((c) => c.status === "review") ? "review" : overall;
-      return { overall: finalOverall, checks };
-    });
+    const result = await step.do("run-rules", async () => checkDocuments(docs, await this.agent.getSettings()));
 
     // Step 4: save the check to memory.
     await step.do("save-check", async () => {
@@ -167,5 +22,19 @@ export class DocCheckWorkflow extends AgentWorkflow<ChatAgent, CheckParams> {
     });
 
     await step.reportComplete({ checkId });
+  }
+}
+
+// Batch: files dropped on the board can belong to many shipments.
+// Each one is read, matched to a shipment on the pickup list, and the
+// affected shipments are checked again with everything they now have.
+export class BatchWorkflow extends AgentWorkflow<ChatAgent, { batchId: string }> {
+  async run(event: AgentWorkflowEvent<{ batchId: string }>, step: AgentWorkflowStep) {
+    const { batchId } = event.payload;
+    const docs = await readDocuments(step, this.agent, this.env.AI, batchId);
+    await step.do("file-and-recheck", async () => {
+      await this.agent.fileBatch(batchId, docs);
+    });
+    await step.reportComplete({ batchId });
   }
 }

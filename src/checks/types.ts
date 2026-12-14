@@ -10,6 +10,7 @@ export const DOC_TYPES = [
   "air_waybill",
   "hazmat_shipping_paper",
   "dg_declaration",
+  "pickup_list",
   "other"
 ] as const;
 export type DocType = (typeof DOC_TYPES)[number];
@@ -24,6 +25,7 @@ export const DOC_LABELS: Record<DocType, string> = {
   air_waybill: "Air waybill",
   hazmat_shipping_paper: "Hazmat shipping paper",
   dg_declaration: "Shipper's Declaration for Dangerous Goods",
+  pickup_list: "Pickup list",
   other: "Other"
 };
 

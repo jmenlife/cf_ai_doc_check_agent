@@ -130,6 +130,7 @@ const SHORT: Record<DocType, string> = {
   air_waybill: "Air waybill",
   hazmat_shipping_paper: "Hazmat paper",
   dg_declaration: "DG declaration",
+  pickup_list: "Plan",
   other: "Other document"
 };
 
@@ -146,11 +147,23 @@ const MISMATCH_ACTION: Partial<Record<FieldName, string>> = {
     "The carrier on the paperwork isn't the one on the rate con. Confirm who actually hauled it before paying. This can mean the load was double brokered."
 };
 
-export function runRules(docs: CheckedDoc[], settings: Settings = SETTINGS): { overall: Status; checks: CheckResult[] } {
+// What the pickup list says about the shipment, when there is one.
+export type RuleContext = {
+  stage?: "planned" | "picked_up" | "delivered";
+  mode?: "ground" | "air";
+  hazmat?: boolean;
+};
+
+export function runRules(
+  docs: CheckedDoc[],
+  settings: Settings = SETTINGS,
+  ctx: RuleContext = {}
+): { overall: Status; checks: CheckResult[]; missing: DocType[] } {
   const checks: CheckResult[] = [];
+  const paper = docs.filter((d) => d.docType !== "pickup_list");
   const add = (c: Omit<CheckResult, "values" | "headline"> & { values?: ShownValue[]; headline?: string }) =>
     checks.push({ values: [], headline: c.label, ...c });
-  const typesPresent = new Set(docs.map((d) => d.docType));
+  const typesPresent = new Set(paper.map((d) => d.docType));
   // Short document names: "BOL", "Rate con", or the file name when two are the same type.
   const src = (doc: CheckedDoc) =>
     docs.filter((d) => d.docType === doc.docType).length > 1 ? `${SHORT[doc.docType]} (${doc.name})` : SHORT[doc.docType];
@@ -194,18 +207,22 @@ export function runRules(docs: CheckedDoc[], settings: Settings = SETTINGS): { o
   const isExport = foreign.length > 0 || typesPresent.has("commercial_invoice");
 
   // Rule 3: every required document is there.
-  const isAir = typesPresent.has("air_waybill");
+  const isAir = ctx.mode ? ctx.mode === "air" : typesPresent.has("air_waybill");
   const baseSet = isAir ? AIR_SET : DOMESTIC_SET;
-  const required = isExport ? [...baseSet, ...EXPORT_SET] : baseSet;
+  // Before delivery, nobody has a POD yet, so it is not required.
+  const notDelivered = ctx.stage === "planned" || ctx.stage === "picked_up";
+  const required = (isExport ? [...baseSet, ...EXPORT_SET] : baseSet).filter(
+    (t) => !(notDelivered && t === "proof_of_delivery")
+  );
   const missing = required.filter((t) => !typesPresent.has(t));
-  // Until shipment status is known, a missing POD alone is not a failure:
-  // it is expected before delivery and required after.
-  const onlyPod = missing.length === 1 && missing[0] === "proof_of_delivery";
+  // With no stage known, a missing POD alone is a review: expected before
+  // delivery and required after. Once the plan says delivered, it fails.
+  const onlyPod = missing.length === 1 && missing[0] === "proof_of_delivery" && ctx.stage !== "delivered";
   add({
     id: "required-docs",
     label: "All documents present",
     headline: onlyPod ? "No POD yet" : `Missing ${missing.map((t) => SHORT[t]).join(", ")}`,
-    values: missing.length ? [{ source: "Received", value: docs.map((d) => SHORT[d.docType]).join(", ") }] : [],
+    values: missing.length ? [{ source: "Received", value: paper.map((d) => SHORT[d.docType]).join(", ") || "Nothing yet" }] : [],
     action: onlyPod
       ? "Normal before delivery. Get the signed POD once the load delivers."
       : `Request the ${missing.map((t) => SHORT[t]).join(" and ")} before this moves.`,
@@ -221,7 +238,7 @@ export function runRules(docs: CheckedDoc[], settings: Settings = SETTINGS): { o
   // Rule 4: no document type appears twice.
   for (const t of new Set(docs.map((d) => d.docType))) {
     const same = docs.filter((d) => d.docType === t);
-    if (same.length > 1 && t !== "other") {
+    if (same.length > 1 && t !== "other" && t !== "pickup_list") {
       add({
         id: `duplicate-${t}`,
         label: "No duplicate documents",
@@ -604,6 +621,51 @@ export function runRules(docs: CheckedDoc[], settings: Settings = SETTINGS): { o
     }
   }
 
+  // Plan checks: hazmat flag and pickup date on the pickup list.
+  if (ctx.hazmat === true && !hazOk.length && paper.length) {
+    add({
+      id: "plan-hazmat-missing",
+      label: "Hazmat on paperwork",
+      headline: "Pickup list says hazmat, but the paperwork has no hazmat description",
+      values: [{ source: "Plan", value: "Hazmat: Yes" }, { source: "Paperwork", value: "No UN line found" }],
+      action: "Get the shipper to add the hazmat description to the BOL before pickup, or correct the pickup list if it isn't hazmat.",
+      status: "fail",
+      detail: "The plan marks this shipment hazmat but no hazmat line was found on any document.",
+      evidence: []
+    });
+  }
+  if (ctx.hazmat === false && hazOk.length) {
+    add({
+      id: "plan-hazmat-extra",
+      label: "Hazmat on plan",
+      headline: "Paperwork has hazmat the pickup list doesn't",
+      values: [{ source: "Plan", value: "Hazmat: No" }, { source: "Paperwork", value: [...new Set(hazOk.map((h) => h.un_number))].join(", ") }],
+      action: "Confirm the carrier knows this is hazmat (driver endorsement, placards) and fix the pickup list.",
+      status: "review",
+      detail: "Hazmat lines found on a shipment the plan marks as not hazmat.",
+      evidence: []
+    });
+  }
+  const planPickup = verifiedValues(docs.filter((d) => d.docType === "pickup_list"), "pickup_date")[0];
+  const bolPickup = firstOf("bill_of_lading", "pickup_date");
+  if (planPickup && bolPickup) {
+    const a = parseDate(planPickup.value);
+    const b = parseDate(bolPickup.value);
+    if (Number.isFinite(a) && Number.isFinite(b) && a !== b) {
+      const days = Math.round((b - a) / 86_400_000);
+      add({
+        id: "plan-pickup",
+        label: "Pickup date",
+        headline: `Picked up ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ${days > 0 ? "late" : "early"} vs the plan`,
+        values: [{ source: "Plan", value: planPickup.value }, { source: "BOL", value: bolPickup.value }],
+        action: days > 0 ? "Log it on the carrier scorecard and check that the delivery appointment still works." : "Confirm the early pickup was approved.",
+        status: "review",
+        detail: `Planned ${planPickup.value}, BOL dated ${bolPickup.value}.`,
+        evidence: []
+      });
+    }
+  }
+
   // Export rules.
   if (isExport) {
     const ci = docs.find((d) => d.docType === "commercial_invoice");
@@ -730,5 +792,5 @@ export function runRules(docs: CheckedDoc[], settings: Settings = SETTINGS): { o
     : checks.some((c) => c.status === "review")
       ? "review"
       : "pass";
-  return { overall, checks };
+  return { overall, checks, missing };
 }

@@ -230,6 +230,11 @@ describe("hallucination guard", () => {
     expect(doc.fields.map((f) => f.verified)).toEqual([false, true, true]);
   });
 
+  it("splits a hazard class written as '9, II' into class and packing group", () => {
+    const ex = cleanExtraction({ docType: "bill_of_lading", fields: [], hazmatItems: [{ un_number: "UN3481", shipping_name: "x", hazard_class: "9, II", packing_group: "", quote: "q" }] });
+    expect(ex.hazmatItems![0]).toMatchObject({ hazard_class: "9", packing_group: "II" });
+  });
+
   it("drops placeholder values but keeps real ones", () => {
     const ex = cleanExtraction({ docType: "commercial_invoice", fields: [
       { name: "weight_lbs", value: "No value available", quote: "No quote available for total weight" },

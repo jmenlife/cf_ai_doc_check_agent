@@ -29,6 +29,24 @@ DH-70215 · 🔴 HOLD: 2 problems, 1 to check
 
 Ask "where did you find the PO?" to see the exact line from each document. Ask "which shipments failed this week?" to search past checks.
 
+## The Board: a day's pickups at once
+
+1. **Load the pickup list** (CSV from any TMS, ERP, or spreadsheet). This is the plan, the source of truth.
+2. **Drop every document** for every shipment, in any order. Code matches each one to its shipment by BOL, AWB, load, Pro, or PO number. Anything that doesn't match waits in an **Unassigned** pile with an "Assign to" dropdown.
+3. **Read the readiness board:** one row per shipment, 🔴 Hold, 🟡 Check, 🟢 Ready, or ⚪ Waiting, with documents received ✓ and missing ✗. Click a row for the full result.
+
+What the plan adds:
+
+| Check | Example |
+| --- | --- |
+| Paperwork vs plan | "Plan 4500-2210 · Rate con 4500-2201 · BOL 4500-2210" catches errors even when the documents agree with each other |
+| Stage aware documents | No POD asked for before delivery; a missing POD fails once the plan says delivered |
+| Mode | Air shipments need an air waybill, not a BOL and rate con |
+| Hazmat flag | Plan says hazmat but no UN line → hold. UN lines the plan doesn't expect → check |
+| Pickup date | Picked up later than planned → check, for the carrier scorecard |
+
+Click **Load sample list** on the Board, then drop all of `test-shipments` at once. The chat can answer questions about the board too: "Which pickups are missing documents?"
+
 ## How it uses Cloudflare
 
 | Piece | What I used |
@@ -37,8 +55,9 @@ Ask "where did you find the PO?" to see the exact line from each document. Ask "
 | Reading PDFs | Text layer read in the browser with line breaks kept; Workers AI `toMarkdown` as backup |
 | Reading fields | Llama 3.3 on Workers AI, with a quote for every value |
 | Chat | GLM 4.7 Flash on Workers AI |
-| Workflow | Cloudflare Workflows reads each file in its own step and retries AI steps that fail |
-| Memory | A Durable Object stores every check, the chat, and settings in SQLite |
+| Workflows | One for a quick check, one for a batch. Each file is read in its own step, and AI steps that fail are retried |
+| Memory | A Durable Object stores the pickup list, every document, every check, the chat, and settings in SQLite |
+| Live board | Durable Object state syncs to the page, so the board updates as checks finish |
 
 ## How it avoids hallucinations
 
@@ -87,7 +106,7 @@ You need Node.js 22 or newer and a free Cloudflare account.
 npm install
 npx wrangler login
 npm run dev      # then open http://localhost:5173
-npm test         # 36 tests for the rules and guards, no AI needed
+npm test         # 53 tests for the rules, guards, pickup list, and matching, no AI needed
 npm run deploy
 ```
 
@@ -95,8 +114,11 @@ npm run deploy
 
 | File | What it does |
 | --- | --- |
-| `src/server.ts` | Chat agent, tools, and SQLite memory |
-| `src/workflow.ts` | The check Workflow: read, extract, verify, rules, save |
+| `src/server.ts` | Chat agent, tools, board, and SQLite memory |
+| `src/workflow.ts` | The quick check and batch Workflows |
+| `src/read-docs.ts` | Reading files: text, PDFs, photos read twice |
+| `src/checks/plan.ts` | Pickup list parsing and document matching |
+| `src/board.tsx` | The Board tab |
 | `src/checks/extract.ts` | The only AI calls that read documents |
 | `src/checks/verify.ts` | The hallucination guards |
 | `src/checks/rules.ts` | The document rules |
@@ -106,8 +128,7 @@ npm run deploy
 
 ## Limits and what's next
 
-- One upload is one shipment. Next: upload tomorrow's pickup list as a CSV, drop a batch of documents, and have them sorted to shipments automatically, with a readiness board.
-- Stage aware rules (planned, picked up, delivered) come with the pickup list.
+- Next: carrier email inbox ingestion, an approved carrier list per lane, a reviewer sign off with a reason, and originals stored in R2 for the audit trail.
 - It doesn't decide licenses, ECCNs, HS classification, or hazmat exceptions. Those stay with a person.
 - There is no login yet. Don't upload real customer documents to a public copy.
 

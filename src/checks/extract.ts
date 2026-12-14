@@ -246,13 +246,23 @@ export function cleanExtraction(raw: unknown): Extraction {
   const hazmatItems = (Array.isArray(rawHaz) ? rawHaz : [])
     .map((h) => (h ?? {}) as Record<string, unknown>)
     .filter((h) => /\d{4}/.test(str(h.un_number ?? h.un ?? h.id_number)))
-    .map((h) => ({
-      un_number: str(h.un_number ?? h.un ?? h.id_number).trim(),
-      shipping_name: str(h.shipping_name ?? h.proper_shipping_name ?? h.name).trim(),
-      hazard_class: str(h.hazard_class ?? h.class).trim(),
-      packing_group: str(h.packing_group ?? h.pg).trim(),
-      quote: str(h.quote ?? h.line).trim()
-    }));
+    .map((h) => {
+      let hazard_class = str(h.hazard_class ?? h.class).trim();
+      let packing_group = str(h.packing_group ?? h.pg).trim();
+      // The AI sometimes puts "9, II" in the class. Code splits it into class 9 and packing group II.
+      const both = hazard_class.match(/^(?:class\s*)?(\d(?:\.\d)?)\s*,\s*(?:pg\s*)?(I{1,3})$/i);
+      if (both && !packing_group) {
+        hazard_class = both[1];
+        packing_group = both[2].toUpperCase();
+      }
+      return {
+        un_number: str(h.un_number ?? h.un ?? h.id_number).trim(),
+        shipping_name: str(h.shipping_name ?? h.proper_shipping_name ?? h.name).trim(),
+        hazard_class,
+        packing_group,
+        quote: str(h.quote ?? h.line).trim()
+      };
+    });
 
   if (!fields.length && !lineItems.length && !hazmatItems.length) {
     throw new Error(`The AI found no fields. Its answer began: ${JSON.stringify(raw).slice(0, 300)}`);
