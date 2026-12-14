@@ -292,7 +292,7 @@ function Chat() {
   const mcpPanelRef = useRef<HTMLDivElement>(null);
 
   const [tab, setTab] = useState<"chat" | "board">("chat");
-  const [board, setBoard] = useState<BoardState>({ rows: [], unassigned: [], busy: null, updatedAt: "" });
+  const [board, setBoard] = useState<BoardState>({ rows: [], unassigned: [], busy: null, notice: null, updatedAt: "" });
 
   const agent = useAgent<ChatAgent, BoardState>({    agent: "ChatAgent",
         name: visitorId,

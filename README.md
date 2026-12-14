@@ -2,6 +2,8 @@
 
 An AI agent on Cloudflare Workers that checks a shipment's paperwork before it moves: BOLs, rate confirmations, PODs, packing lists, commercial invoices, air waybills, and hazmat lines.
 
+**Live demo:** https://cf-ai-doc-check-agent.jmenlife.workers.dev
+
 I built this after my [invoice audit agent](https://github.com/jmenlife/cf_ai_invoice_audit_agent), on the same setup. **The AI reads the paperwork. Plain code decides. A person makes the final call.**
 
 All sample data here is made up. None of the companies are real.

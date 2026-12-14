@@ -61,6 +61,8 @@ async function withRetry<T>(fn: () => Promise<T>, tries = 3, label = "AI call"):
     } catch (e) {
       last = e;
       console.warn(`[doc-check] ${label} failed (try ${i + 1} of ${tries}):`, e instanceof Error ? e.message : e);
+      // The daily AI limit won't clear with a retry, so stop right away.
+      if (/\b4006\b|daily free allocation/i.test(e instanceof Error ? e.message : String(e))) throw e;
       await new Promise((r) => setTimeout(r, 500 * 2 ** i));
     }
   }

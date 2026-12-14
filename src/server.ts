@@ -17,7 +17,7 @@ import { DOC_LABELS, type CheckResult, type DocType, type Status } from "./check
 import type { ReadDoc } from "./workflow";
 import { formatSummary } from "./checks/summary";
 import { matchShipment, parsePickupList, planToDoc, refsOf, type PlanRow } from "./checks/plan";
-import { checkDocuments } from "./read-docs";
+import { checkDocuments, QUOTA_NOTE } from "./read-docs";
 
 // Cloudflare needs the Workflows exported from this main file.
 export { DocCheckWorkflow, BatchWorkflow } from "./workflow";
@@ -43,9 +43,11 @@ export type BoardState = {
   rows: BoardRow[];
   unassigned: UnassignedDoc[];
   busy: string | null;
+  // A message for the whole board, like the daily AI limit being reached.
+  notice: string | null;
   updatedAt: string;
 };
-const EMPTY_BOARD: BoardState = { rows: [], unassigned: [], busy: null, updatedAt: "" };
+const EMPTY_BOARD: BoardState = { rows: [], unassigned: [], busy: null, notice: null, updatedAt: "" };
 const SHORT_DOC: Partial<Record<DocType, string>> = {
   bill_of_lading: "BOL",
   rate_confirmation: "Rate con",
@@ -163,8 +165,15 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
       files INTEGER NOT NULL,
       matched INTEGER,
       unassigned INTEGER,
+      skipped INTEGER,
       created_at TEXT NOT NULL
     )`;
+
+    try {
+      this.sql`ALTER TABLE batches ADD COLUMN skipped INTEGER`;
+    } catch {
+      // Already there.
+    }
 
     // Memory: settings a person can change, with approval.
     this.sql`CREATE TABLE IF NOT EXISTS settings (
@@ -273,7 +282,9 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
     this.sql`UPDATE checks SET status = 'failed' WHERE id = ${workflowId}`;
     this.sql`DELETE FROM check_files WHERE check_id = ${workflowId}`;
     await this.postChatMessage(
-      `That check failed after its retries: ${error}. No result was saved, so please attach the documents again.`
+      /4006|daily free allocation/i.test(error)
+        ? "The daily Workers AI limit was reached, so these documents couldn't be read. It resets at 00:00 UTC (6 PM Central). Attach them again after that."
+        : `That check failed after its retries: ${error}. No result was saved, so please attach the documents again.`
     );
   }
 
@@ -382,7 +393,7 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
   }
 
   // Rebuilds the board and pushes it to the page.
-  refreshBoard(busy: string | null = null) {
+  refreshBoard(busy: string | null = null, notice: string | null = null) {
     const rows: BoardRow[] = this.sql<{ id: string; plan: string; verdict: Verdict; result: string | null }>`
       SELECT id, plan, verdict, result FROM shipments`.map((s) => {
       const plan = JSON.parse(s.plan) as PlanRow;
@@ -414,7 +425,7 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
       const doc = JSON.parse(d.doc) as ReadDoc;
       return { id: d.id, name: d.name, type: shortDoc(doc.docType), refs: refsOf(doc), reason: d.note ?? "" };
     });
-    this.setState({ rows, unassigned, busy, updatedAt: new Date().toISOString() });
+    this.setState({ rows, unassigned, busy, notice, updatedAt: new Date().toISOString() });
   }
 
   // The batch Workflow calls this after reading every file.
@@ -423,6 +434,10 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
     const touched = new Set<string>();
     let matched = 0;
     const now = new Date().toISOString();
+    // Files skipped because the daily AI limit ran out aren't filed at all:
+    // they were never read, so they are simply dropped again later.
+    const skipped = docs.filter((d) => d.error === QUOTA_NOTE);
+    docs = docs.filter((d) => d.error !== QUOTA_NOTE);
     for (const doc of docs) {
       const m = doc.error ? { shipmentId: null, matchedOn: [], reason: `Couldn't read it: ${doc.error}` } : matchShipment(doc, plans);
       const note = m.shipmentId ? `Matched on ${m.matchedOn.join(", ")}` : m.reason ?? "";
@@ -434,14 +449,26 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
       }
     }
     for (const id of touched) this.recheckShipment(id);
-    this.sql`UPDATE batches SET matched = ${matched}, unassigned = ${docs.length - matched} WHERE id = ${batchId}`;
+    this.sql`UPDATE batches SET matched = ${matched}, unassigned = ${docs.length - matched}, skipped = ${skipped.length} WHERE id = ${batchId}`;
     this.sql`DELETE FROM check_files WHERE check_id = ${batchId}`;
-    this.refreshBoard();
+    this.refreshBoard(
+      null,
+      skipped.length
+        ? `${skipped.length} file${skipped.length === 1 ? " wasn't" : "s weren't"} read: the daily Workers AI limit was reached. It resets at 00:00 UTC (6 PM Central). Drop ${skipped.length === 1 ? "it" : "them"} again after that. Nothing else was lost.`
+        : null
+    );
   }
 
   private async postBatchSummary(batchId: string) {
-    const [b] = this.sql<{ matched: number; unassigned: number }>`SELECT matched, unassigned FROM batches WHERE id = ${batchId}`;
+    const [b] = this.sql<{ matched: number; unassigned: number; skipped: number | null }>`
+      SELECT matched, unassigned, skipped FROM batches WHERE id = ${batchId}`;
     if (!b) return;
+    if (b.skipped && !b.matched && !b.unassigned) {
+      await this.postChatMessage(
+        `### ⚠️ Daily AI limit reached\nNone of the ${b.skipped} files could be read today. The Workers AI free allowance resets at 00:00 UTC (6 PM Central). Drop them again after that. Nothing was lost.`
+      );
+      return;
+    }
     const rows = this.state.rows;
     const n = (v: Verdict) => rows.filter((r) => r.verdict === v).length;
     const shipments = new Set(
@@ -451,6 +478,7 @@ export class ChatAgent extends AIChatAgent<Env, BoardState> {
       [
         `### 📋 Board updated`,
         `${b.matched + b.unassigned} documents read: ${b.matched} matched to ${shipments} shipment${shipments === 1 ? "" : "s"}${b.unassigned ? `, **${b.unassigned} unassigned**` : ""}.`,
+        ...(b.skipped ? [`⚠️ ${b.skipped} more weren't read because the daily Workers AI limit was reached. Drop them again after 6 PM Central.`] : []),
         "",
         `🔴 ${n("fail")} on hold · 🟡 ${n("review")} to check · 🟢 ${n("pass")} ready · ⚪ ${n("waiting")} waiting on documents`,
         "",

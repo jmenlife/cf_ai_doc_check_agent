@@ -42,6 +42,28 @@ const VERDICT: Record<Verdict, { icon: string; label: string; tone: string }> = 
   waiting: { icon: "⚪", label: "Waiting", tone: "text-kumo-subtle" }
 };
 
+// Dropped folders are opened and every file inside is used, including subfolders.
+// The folder list has to be read right away, before the browser clears the drop.
+async function filesFromDrop(dt: DataTransfer): Promise<File[]> {
+  const entries = [...dt.items].map((i) => i.webkitGetAsEntry()).filter((e): e is FileSystemEntry => e !== null);
+  if (!entries.length) return [...dt.files];
+  const out: File[] = [];
+  const walk = async (entry: FileSystemEntry): Promise<void> => {
+    if (entry.isFile) {
+      out.push(await new Promise<File>((ok, fail) => (entry as FileSystemFileEntry).file(ok, fail)));
+    } else if (entry.isDirectory) {
+      const reader = (entry as FileSystemDirectoryEntry).createReader();
+      let batch: FileSystemEntry[];
+      do {
+        batch = await new Promise<FileSystemEntry[]>((ok, fail) => reader.readEntries(ok, fail));
+        for (const e of batch) await walk(e);
+      } while (batch.length);
+    }
+  };
+  for (const e of entries) await walk(e);
+  return out;
+}
+
 const csvHref = (text: string) => `data:text/csv;charset=utf-8,${encodeURIComponent(text)}`;
 
 export function Board({ agent, board, connected }: { agent: BoardAgent; board: BoardState; connected: boolean }) {
@@ -73,9 +95,19 @@ export function Board({ agent, board, connected }: { agent: BoardAgent; board: B
   // then sent one per request so large batches never hit a size limit.
   const uploadDocs = useCallback(
     async (files: File[]) => {
-      const docs = files.filter(isSupported);
-      if (!docs.length) return;
+      // Hidden system files like .DS_Store are skipped quietly.
+      const docs = files.filter((f) => !f.name.startsWith(".") && isSupported(f));
+      if (!docs.length) {
+        setMessage({
+          tone: "warn",
+          text: files.length
+            ? `None of those ${files.length} item${files.length === 1 ? " is" : "s are"} a PDF, photo, or text file.`
+            : "Nothing was dropped. Try selecting the files with Choose files."
+        });
+        return;
+      }
       setMessage(null);
+      setUploading(`Preparing ${docs.length} file${docs.length === 1 ? "" : "s"}...`);
       const batchId = crypto.randomUUID();
       const base = `/agents/chat-agent/${encodeURIComponent(agent.name)}`;
       try {
@@ -190,7 +222,7 @@ export function Board({ agent, board, connected }: { agent: BoardAgent; board: B
           onDrop={(e) => {
             e.preventDefault();
             setDragging(false);
-            void uploadDocs([...e.dataTransfer.files]);
+            void filesFromDrop(e.dataTransfer).then(uploadDocs);
           }}
         >
           <TrayArrowDownIcon size={28} className="mx-auto text-kumo-subtle" />
@@ -198,8 +230,8 @@ export function Board({ agent, board, connected }: { agent: BoardAgent; board: B
             <Text bold>2. Drop documents for any shipment</Text>
           </div>
           <Text size="sm" variant="secondary">
-            BOLs, rate cons, PODs, invoices, air waybills. PDFs, photos, or text, in any order. Each one is matched to its shipment by
-            BOL, AWB, load, Pro, or PO number.
+            BOLs, rate cons, PODs, invoices, air waybills. PDFs, photos, or text, in any order. Whole folders work too. Each one is
+            matched to its shipment by BOL, AWB, load, Pro, or PO number.
           </Text>
           <div className="mt-3 flex justify-center">
             <Button variant="secondary" disabled={!connected || !!busy} onClick={() => filesRef.current?.click()}>
@@ -220,6 +252,10 @@ export function Board({ agent, board, connected }: { agent: BoardAgent; board: B
           />
           {busy && <p className="mt-3 text-sm text-kumo-brand animate-pulse">{busy}</p>}
         </section>
+
+        {board.notice && (
+          <div className="rounded-lg px-4 py-3 text-sm bg-amber-500/10 text-amber-800 border border-amber-500/30">⚠️ {board.notice}</div>
+        )}
 
         {message && (
           <div

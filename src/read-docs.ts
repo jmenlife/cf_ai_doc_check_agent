@@ -22,6 +22,23 @@ export type FileSource = {
   ): { name: string; mediaType: string; data: string } | null | Promise<{ name: string; mediaType: string; data: string } | null>;
 };
 
+// Workers AI returns code 4006 when the account's daily free allowance is used up.
+// Retrying won't help until it resets, so those files are skipped with a clear note.
+export const QUOTA_NOTE =
+  "Daily Workers AI limit reached. It resets at 00:00 UTC (6 PM Central). Drop this file again after that.";
+export const isQuotaError = (e: unknown) => /\b4006\b|daily free allocation/i.test(e instanceof Error ? e.message : String(e));
+const readable = (e: unknown) => (isQuotaError(e) ? QUOTA_NOTE : e instanceof Error ? e.message : String(e));
+
+// Runs a step. If it still fails after its retries, the file is marked unreadable
+// instead of stopping the whole batch.
+async function safeStep<T>(run: () => Promise<T>, onFail: (message: string) => T): Promise<T> {
+  try {
+    return await run();
+  } catch (e) {
+    return onFail(readable(e));
+  }
+}
+
 // A text PDF yields at least this many characters. Less means it is a scan.
 const MIN_PDF_TEXT = 40;
 
@@ -59,12 +76,20 @@ export async function readDocuments(
     const pages: { source: ReadDoc["source"]; text: string; error?: string }[] = [];
     for (const i of group.idx) {
       pages.push(
-        await step.do(`read-file-${i}`, AI_RETRIES, async () => {
+        await safeStep(
+          () =>
+        step.do(`read-file-${i}`, AI_RETRIES, async () => {
           const file = await files.getCheckFile(checkId, i);
           if (!file) return { source: "text" as const, text: "", error: "File not found." };
           const base64 = file.data.slice(file.data.indexOf(",") + 1);
           if (file.mediaType.startsWith("image/")) {
-            return { source: "photo" as const, text: await transcribeImage(ai, file.data) };
+            try {
+              return { source: "photo" as const, text: await transcribeImage(ai, file.data) };
+            } catch (e) {
+              // Out of daily AI: no point retrying, so stop here with a clear note.
+              if (isQuotaError(e)) return { source: "photo" as const, text: "", error: QUOTA_NOTE };
+              throw e;
+            }
           }
           if (file.mediaType === "application/pdf") {
             const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
@@ -76,7 +101,9 @@ export async function readDocuments(
           }
           const text = new TextDecoder().decode(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
           return { source: "text" as const, text };
-        })
+        }),
+          (message) => ({ source: "photo" as const, text: "", error: message })
+        )
       );
     }
 
@@ -86,7 +113,7 @@ export async function readDocuments(
     if (pages.every((p) => p.source === "photo" && !p.error)) {
       for (const i of group.idx) {
         secondReads.push(
-          await step.do(`second-read-${i}`, AI_RETRIES, async () => {
+          await safeStep(() => step.do(`second-read-${i}`, AI_RETRIES, async () => {
             const file = await files.getCheckFile(checkId, i);
             if (!file) return null;
             try {
@@ -95,7 +122,7 @@ export async function readDocuments(
               console.warn(`[doc-check] Second read failed for page ${i}:`, e instanceof Error ? e.message : e);
               return null;
             }
-          })
+          }), () => null)
         );
       }
     }
@@ -115,7 +142,7 @@ export async function readDocuments(
 
     // Step 2 for each document: the AI pulls out fields, then code checks every quote.
     // If the AI keeps failing, the document goes to review instead of stopping the check.
-    const checked = await step.do(`extract-${group.idx[0]}`, AI_RETRIES, async (): Promise<ReadDoc> => {
+    const checked = await safeStep(() => step.do(`extract-${group.idx[0]}`, AI_RETRIES, async (): Promise<ReadDoc> => {
       try {
         console.log(`[doc-check] Text read from ${group.name}:\n${text.slice(0, 4000)}`);
         const extraction = await extractFields(ai, text);
@@ -126,9 +153,9 @@ export async function readDocuments(
         if (secondText) return { ...crossCheckReads(checkedDoc, secondText), source };
         return { ...checkedDoc, source, notes: ["The second read of this photo failed, so its numbers were only read once."] };
       } catch (e) {
-        return { name: group.name, docType: "other", fields: [], lineItems: [], source, error: e instanceof Error ? e.message : String(e) };
+        return { name: group.name, docType: "other", fields: [], lineItems: [], source, error: readable(e) };
       }
-    });
+    }), (message): ReadDoc => ({ name: group.name, docType: "other", fields: [], lineItems: [], source, error: message }));
     docs.push(checked);
   }
   return docs;
